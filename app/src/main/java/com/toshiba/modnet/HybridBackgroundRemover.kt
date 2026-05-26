@@ -14,6 +14,7 @@ class HybridBackgroundRemover(
     private val isNet = IsNetRemover(appContext)
     private val mlKit = MlKitFallbackRemover(appContext)
     private val u2Net = U2NetRemover(appContext)
+    private val foregroundOnnx = ForegroundOnnxRemover(appContext)
 
     suspend fun initialize() = withContext(Dispatchers.IO) {
         BackgroundRemover.initialize(appContext)
@@ -147,6 +148,20 @@ class HybridBackgroundRemover(
                 u2Net.getMask(source, model.assetName)
                     ?: throw IllegalStateException("${model.assetName} is not available")
             }
+            BackgroundMaskModel.IS_NET -> {
+                val result = isNet.getCoreMask(source)
+                    ?: throw IllegalStateException("${model.assetName} is not available")
+                result.mask to result.confidencePercent
+            }
+            BackgroundMaskModel.RES2NET,
+            BackgroundMaskModel.BIREFNET,
+            BackgroundMaskModel.MOBILENET_V2 -> {
+                foregroundOnnx.getMask(
+                    bitmap = source,
+                    assetName = model.assetName,
+                    inputSize = requireNotNull(model.inputSize),
+                ) ?: throw IllegalStateException("${model.assetName} is not available")
+            }
         }
         return MaskModelResult(
             mask = mask,
@@ -227,6 +242,7 @@ class HybridBackgroundRemover(
         isNet.close()
         mlKit.close()
         u2Net.close()
+        foregroundOnnx.close()
         BackgroundRemover.close()
     }
 }
