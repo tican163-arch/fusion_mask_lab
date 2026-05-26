@@ -1,0 +1,20 @@
+.gradle/
+.idea/
+.cxx/
+**/.cxx/
+build/
+**/build/
+local.properties
+*.iml
+*.keystore
+*.jks
+*.log
+
+# Android generated output
+captures/
+*.apk
+*.aab
+
+# OS files
+.DS_Store
+Thumbs.db
