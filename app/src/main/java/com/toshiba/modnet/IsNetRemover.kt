@@ -14,7 +14,7 @@ import kotlin.math.min
 
 class IsNetRemover(
     private val context: Context,
-    private val inputSize: Int = 1024,
+    private val inputSize: Int = 512,
 ) : AutoCloseable {
     private companion object {
         private const val TAG = "IsNetRemover"
@@ -26,13 +26,23 @@ class IsNetRemover(
     private var assetName: String? = null
 
     val isAvailable: Boolean
-        get() = findModelAsset() != null
+        get() = true
 
-    fun initializeIfAvailable(): Boolean {
-        if (session != null) return true
-        val modelAsset = findModelAsset() ?: return false
+    fun initializeIfAvailable(modelAsset: String): Boolean {
+        if (session != null && assetName == modelAsset) return true
+        
+        session?.close()
+        session = null
+        inputName = null
+        
         val options = OrtSession.SessionOptions().apply {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            try {
+                addNnapi()
+                Log.d(TAG, "NNAPI Hardware Acceleration activated successfully!")
+            } catch (e: Exception) {
+                Log.w(TAG, "NNAPI not supported on this device, falling back to CPU", e)
+            }
             setIntraOpNumThreads(max(1, Runtime.getRuntime().availableProcessors() / 2))
         }
         return try {
@@ -42,13 +52,16 @@ class IsNetRemover(
             inputName = created.inputInfo.keys.firstOrNull()
             assetName = modelAsset
             true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to load model $modelAsset", e)
+            false
         } finally {
             options.close()
         }
     }
 
-    fun getCoreMask(bitmap: Bitmap): IsNetMaskResult? {
-        if (!initializeIfAvailable()) return null
+    fun getCoreMask(bitmap: Bitmap, modelAsset: String, inputSize: Int): IsNetMaskResult? {
+        if (!initializeIfAvailable(modelAsset)) return null
 
         val currentSession = session ?: return null
         val currentInputName = inputName ?: return null
@@ -73,7 +86,9 @@ class IsNetRemover(
                     letterboxed.contentWidth,
                     letterboxed.contentHeight,
                 )
-                val mask = content.resizeBilinear(source.width, source.height).blurBoxSeparable(1)
+                val mask = IsNetMaskCleaner.clean(
+                    content.resizeBilinear(source.width, source.height)
+                )
                 if (mask.foregroundCoverage(0.5f) < 0.003f) return null
                 IsNetMaskResult(mask, mask.calculateCertaintyPercent(), assetName ?: "isnet", outputSummary)
             }
@@ -88,12 +103,6 @@ class IsNetRemover(
         session?.close()
         session = null
         inputName = null
-    }
-
-    private fun findModelAsset(): String? {
-        val names = context.assets.list("")?.toSet().orEmpty()
-        return listOf("isnet-general-use-int8.onnx", "isnet-general-use.onnx", "isnet.onnx")
-            .firstOrNull { it in names }
     }
 
     private fun imageToNchwFloatTensor(image: Bitmap, size: Int): FloatArray {
@@ -145,23 +154,21 @@ class IsNetRemover(
     }
 
     private fun normalizePrediction(raw: FloatArray): FloatArray {
-        var minValue = Float.POSITIVE_INFINITY
-        var maxValue = Float.NEGATIVE_INFINITY
-        for (value in raw) {
-            if (value < minValue) minValue = value
-            if (value > maxValue) maxValue = value
+        // Loại bỏ hoàn toàn nhiễu nền/bóng râm bằng cách nâng ngưỡng cắt lên 0.08f,
+        // đồng thời dùng Smoothstep nới rộng từ [0.08f, 0.50f] để bảo toàn chi tiết tóc siêu mảnh và giữ độ chuyển tiếp mượt mà.
+        val edgeMin = 0.08f
+        val edgeMax = 0.50f
+        return FloatArray(raw.size) {
+            val v = raw[it].coerceIn(0f, 1f)
+            if (v < edgeMin) {
+                0.0f
+            } else if (v > edgeMax) {
+                1.0f
+            } else {
+                val t = (v - edgeMin) / (edgeMax - edgeMin)
+                t * t * (3.0f - 2.0f * t)
+            }
         }
-
-        val range = maxValue - minValue
-        if (range > 1e-6f) {
-            return FloatArray(raw.size) { ((raw[it] - minValue) / range).coerceIn(0f, 1f) }
-        }
-
-        return FloatArray(raw.size) { sigmoid(raw[it]) }
-    }
-
-    private fun sigmoid(value: Float): Float {
-        return (1f / (1f + exp(-value))).coerceIn(0f, 1f)
     }
 }
 

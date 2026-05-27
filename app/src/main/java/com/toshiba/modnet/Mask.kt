@@ -128,13 +128,89 @@ fun applyMaskToImage(image: Bitmap, mask: Mask): Bitmap {
     val srcPixels = IntArray(width * height)
     image.getPixels(srcPixels, 0, width, 0, 0, width, height)
 
-    val outPixels = IntArray(srcPixels.size)
+    var greenRgbDecontamPixels = 0
+    var transparentGreenPixels = 0
+    val pixelCount = srcPixels.size
+
+    val outPixels = IntArray(pixelCount)
     for (i in srcPixels.indices) {
         val src = srcPixels[i]
         val srcAlpha = (src ushr 24) and 0xFF
-        val maskAlpha = (mask.data[i].coerceIn(0f, 1f) * 255f).roundToInt()
-        val alpha = (srcAlpha * maskAlpha / 255f).roundToInt().coerceIn(0, 255)
-        outPixels[i] = (alpha shl 24) or (src and 0x00FFFFFF)
+        val maskFloat = mask.data[i].coerceIn(0f, 1f)
+
+        // Tầng 5: Smoothstep alpha mapping — loại bỏ banding tuyến tính ở vùng chuyển tiếp
+        // Vùng transition [0.02, 0.98]: áp dụng S-curve t²(3−2t) thay vì linear
+        // Vùng fully opaque/transparent: giữ nguyên để không làm mờ lõi hoặc nền
+        val smoothedMask = when {
+            maskFloat < 0.02f -> 0f
+            maskFloat > 0.98f -> 1f
+            else -> {
+                val t = (maskFloat - 0.02f) / 0.96f  // normalize về [0,1]
+                val s = t * t * (3f - 2f * t)         // smoothstep
+                s * 0.96f + 0.02f                      // map về [0.02, 0.98]
+            }
+        }
+
+        val maskAlpha = (smoothedMask * 255f).roundToInt()
+
+        var alpha = (srcAlpha * maskAlpha / 255f).roundToInt().coerceIn(0, 255)
+
+        val rOrig = (src shr 16) and 0xFF
+        val gOrig = (src shr 8) and 0xFF
+        val bOrig = src and 0xFF
+
+        val isGreenSpill = gOrig > rOrig + 12 && gOrig > bOrig + 8 && gOrig > 65
+        val isYellowGreenSpill = gOrig > bOrig + 8 && rOrig > bOrig + 8 &&
+            kotlin.math.abs(rOrig - gOrig) < 65 && gOrig > 70
+
+        // Xác định edge pixel: dùng maskFloat đã tính ở bước smoothstep phía trên
+        val isEdgePixel = maskFloat in 0.03f..0.85f
+
+
+        var r = rOrig
+        var g = gOrig
+        var b = bOrig
+
+        if (isGreenSpill || isYellowGreenSpill) {
+            if (isEdgePixel && alpha < 245) {
+                // Green RGB decontamination: giảm green channel, không chỉ alpha
+                g = minOf(g, maxOf(r, b) + 8)
+                greenRgbDecontamPixels++
+
+                if (alpha in 10..90) {
+                    alpha = (alpha * 0.65f).roundToInt().coerceIn(0, 255)
+                }
+                if (alpha < 35 && (isGreenSpill || isYellowGreenSpill)) {
+                    alpha = 0
+                    transparentGreenPixels++
+                }
+            } else if (!isEdgePixel && alpha < 245) {
+                // Non-edge green spill: suppress green but don't touch alpha (inner region)
+                g = minOf(g, maxOf(r, b) + 16)
+            }
+        }
+
+        // White fringe decontamination: chỉ áp dụng cho pixel KHÔNG có green spill
+        // và KHÔNG ở chế độ green-suppress. Với green spill, công thức white decontam
+        // (C - white)/a KHUẾCH ĐẠI green (do pixel xanh bị trừ white rồi chia a nhỏ).
+        if (alpha in 10..235 && !isGreenSpill && !isYellowGreenSpill &&
+            rOrig > 100 && gOrig > 100 && bOrig > 100) {
+            val a = alpha / 255f
+            // Giả định nền trắng (255,255,255) bị pha vào — chỉ khi pixel sáng
+            r = ((rOrig - (1f - a) * 255f) / a).roundToInt().coerceIn(0, 255)
+            g = ((gOrig - (1f - a) * 255f) / a).roundToInt().coerceIn(0, 255)
+            b = ((bOrig - (1f - a) * 255f) / a).roundToInt().coerceIn(0, 255)
+        }
+
+        outPixels[i] = (alpha shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    if (greenRgbDecontamPixels > 0) {
+        android.util.Log.d(
+            "MaskApply",
+            "greenRgbDecontamPixels=${greenRgbDecontamPixels.toFloat() / pixelCount.toFloat()}, " +
+            "transparentGreenPixels=${transparentGreenPixels.toFloat() / pixelCount.toFloat()}"
+        )
     }
 
     return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {

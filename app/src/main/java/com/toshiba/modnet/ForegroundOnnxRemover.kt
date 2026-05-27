@@ -33,7 +33,8 @@ class ForegroundOnnxRemover(
         val currentInputName = inputName ?: return null
         val source = bitmap.ensureArgb8888CopyIfNeeded()
         val letterboxed = source.toLetterboxedSquare(inputSize)
-        val input = imageToNchwFloatTensor(letterboxed.bitmap, inputSize)
+        val isBiRefNet = assetName.contains("birefnet", ignoreCase = true)
+        val input = imageToNchwFloatTensor(letterboxed.bitmap, inputSize, isBiRefNet)
         val tensor = OnnxTensor.createTensor(
             environment,
             FloatBuffer.wrap(input),
@@ -44,7 +45,7 @@ class ForegroundOnnxRemover(
             currentSession.run(mapOf(currentInputName to tensor)).use { outputs ->
                 val outputTensor = outputs.get(0) as? OnnxTensor ?: return null
                 Log.d(TAG, "$assetName output: ${outputTensor.info.shape.contentToString()}")
-                val rawMask = readOutputMask(outputTensor)
+                val rawMask = readOutputMask(outputTensor, useSigmoidOnly = isBiRefNet)
                 val content = rawMask.crop(
                     letterboxed.contentLeft,
                     letterboxed.contentTop,
@@ -89,24 +90,30 @@ class ForegroundOnnxRemover(
         }
     }
 
-    private fun imageToNchwFloatTensor(image: Bitmap, size: Int): FloatArray {
+    private fun imageToNchwFloatTensor(image: Bitmap, size: Int, isBiRefNet: Boolean): FloatArray {
         val pixels = IntArray(size * size)
         image.getPixels(pixels, 0, size, 0, 0, size, size)
         val plane = size * size
         val out = FloatArray(plane * 3)
         for (i in pixels.indices) {
             val color = pixels[i]
-            val r = ((color shr 16) and 0xFF) / 255f
-            val g = ((color shr 8) and 0xFF) / 255f
-            val b = (color and 0xFF) / 255f
-            out[i] = (r - 0.485f) / 0.229f
-            out[plane + i] = (g - 0.456f) / 0.224f
-            out[plane * 2 + i] = (b - 0.406f) / 0.225f
+            val r = ((color shr 16) and 0xFF).toFloat()
+            val g = ((color shr 8) and 0xFF).toFloat()
+            val b = (color and 0xFF).toFloat()
+            if (isBiRefNet) {
+                out[i] = r
+                out[plane + i] = g
+                out[plane * 2 + i] = b
+            } else {
+                out[i] = (r / 255f - 0.485f) / 0.229f
+                out[plane + i] = (g / 255f - 0.456f) / 0.224f
+                out[plane * 2 + i] = (b / 255f - 0.406f) / 0.225f
+            }
         }
         return out
     }
 
-    private fun readOutputMask(outputTensor: OnnxTensor): Mask {
+    private fun readOutputMask(outputTensor: OnnxTensor, useSigmoidOnly: Boolean): Mask {
         val buffer = outputTensor.floatBuffer ?: error("Foreground model output is not float")
         buffer.rewind()
         val dims = outputTensor.info.shape.filter { it > 0L }.map { it.toInt() }
@@ -122,10 +129,13 @@ class ForegroundOnnxRemover(
 
         val raw = FloatArray(total)
         buffer.get(raw)
-        return Mask(width, height, normalizePrediction(raw))
+        return Mask(width, height, normalizePrediction(raw, useSigmoidOnly))
     }
 
-    private fun normalizePrediction(raw: FloatArray): FloatArray {
+    private fun normalizePrediction(raw: FloatArray, useSigmoidOnly: Boolean): FloatArray {
+        if (useSigmoidOnly) {
+            return FloatArray(raw.size) { sigmoid(raw[it]) }
+        }
         var minValue = Float.POSITIVE_INFINITY
         var maxValue = Float.NEGATIVE_INFINITY
         for (value in raw) {

@@ -18,3 +18,8 @@ captures/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Large Model files
+*.onnx
+*.pt
+*.rar

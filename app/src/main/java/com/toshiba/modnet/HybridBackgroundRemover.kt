@@ -9,31 +9,23 @@ import kotlinx.coroutines.withContext
 class HybridBackgroundRemover(
     context: Context,
 ) : AutoCloseable {
+    private companion object {
+        private const val LAB_PREVIEW_MAX_SIDE = 1080
+    }
+
     private val appContext = context.applicationContext
-    private val yolo = YoloSegRemover(appContext)
     private val isNet = IsNetRemover(appContext)
     private val mlKit = MlKitFallbackRemover(appContext)
-    private val u2Net = U2NetRemover(appContext)
-    private val foregroundOnnx = ForegroundOnnxRemover(appContext)
 
     suspend fun initialize() = withContext(Dispatchers.IO) {
-        BackgroundRemover.initialize(appContext)
+        // No pre-initialization needed
     }
 
     suspend fun prepare(
         backgroundModels: Set<BackgroundMaskModel>,
         coreModels: Set<CoreMaskModel>,
     ) = withContext(Dispatchers.IO) {
-        if (backgroundModels.any { it == BackgroundMaskModel.MODNET_FP16 || it == BackgroundMaskModel.MODNET_INT8 }) {
-            val firstModNet = backgroundModels.first { it == BackgroundMaskModel.MODNET_FP16 || it == BackgroundMaskModel.MODNET_INT8 }
-            BackgroundRemover.initialize(appContext, firstModNet.assetName)
-        }
-        if (coreModels.contains(CoreMaskModel.YOLO_V8)) {
-            yolo.initializeIfAvailable()
-        }
-        if (coreModels.contains(CoreMaskModel.IS_NET)) {
-            isNet.initializeIfAvailable()
-        }
+        // No pre-initialization needed
     }
 
     suspend fun compareBackgrounds(
@@ -43,15 +35,18 @@ class HybridBackgroundRemover(
     ): FusionLabCompareResult = withContext(Dispatchers.Default) {
         val totalStart = SystemClock.elapsedRealtime()
         val source = bitmap.ensureArgb8888CopyIfNeeded()
-        val selectedBackgrounds = backgroundModels.ifEmpty { setOf(BackgroundMaskModel.MODNET_FP16) }
+        val selectedBackgrounds = backgroundModels.ifEmpty { setOf(BackgroundMaskModel.U2NETP) }
         val selectedCores = coreModels
 
-        val backgroundResults = selectedBackgrounds.map { model ->
-            model to runCatching { buildBackgroundMask(source, model) }
-                .getOrElse { failedBackgroundMask(source, model, it) }
-        }
         val coreResults = selectedCores.associateWith { model ->
             runCatching { buildCoreMask(source, model) }.getOrNull()
+        }
+        val backgroundResults = selectedBackgrounds.map { model ->
+            model to try {
+                buildBackgroundMask(source, model)
+            } catch (error: Throwable) {
+                failedBackgroundMask(source, model, error)
+            }
         }
 
         val results = mutableListOf<FusionLabResult>()
@@ -77,17 +72,24 @@ class HybridBackgroundRemover(
                 val core = coreResults[coreModel]
                 results += if (core != null && core.mask.foregroundCoverage() >= 0.003f) {
                     val fusionStart = SystemClock.elapsedRealtime()
-                    val fusedMask = NativeMaskFusion.fuse(
-                        modNetMask = background.mask,
-                        coreMask = core.mask,
-                        erodeRadius = if (coreModel == CoreMaskModel.ML_KIT) 3 else 2,
-                        coreThreshold = when (coreModel) {
-                            CoreMaskModel.YOLO_V8 -> 0.72f
-                            CoreMaskModel.IS_NET -> 0.68f
-                            CoreMaskModel.ML_KIT -> 0.86f
-                        },
-                        modnetWeakThreshold = 0.48f,
-                    )
+                    val fusedMask = if (
+                        coreModel == CoreMaskModel.ML_KIT &&
+                        backgroundModel != BackgroundMaskModel.ML_KIT
+                    ) {
+                        NativeMaskFusion.fuseCoreFirstDetail(
+                            source = source,
+                            detailMask = background.mask,
+                            coreMask = core.mask,
+                        )
+                    } else {
+                        NativeMaskFusion.fuse(
+                            modNetMask = background.mask,
+                            coreMask = core.mask,
+                            erodeRadius = if (coreModel == CoreMaskModel.ML_KIT) 3 else 2,
+                            coreThreshold = 0.86f,
+                            modnetWeakThreshold = 0.48f,
+                        )
+                    }
                     val fusionMs = SystemClock.elapsedRealtime() - fusionStart
                     FusionLabResult(
                         title = "${backgroundModel.label} + ${coreModel.label}",
@@ -128,39 +130,24 @@ class HybridBackgroundRemover(
         )
     }
 
-    private fun buildBackgroundMask(
+    private suspend fun buildBackgroundMask(
         source: Bitmap,
         model: BackgroundMaskModel,
     ): MaskModelResult {
         val start = SystemClock.elapsedRealtime()
         val (mask, confidencePercent) = when (model) {
-            BackgroundMaskModel.MODNET_FP16,
-            BackgroundMaskModel.MODNET_INT8 -> {
-                BackgroundRemover.initialize(appContext, model.assetName)
-                BackgroundRemover.getMask(
+            BackgroundMaskModel.ML_KIT -> {
+                val mask = mlKit.getMask(source)
+                    ?: throw IllegalStateException("ML Kit subject segmentation is not available")
+                mask to mask.calculateCertaintyPercent()
+            }
+            BackgroundMaskModel.U2NETP -> {
+                val result = isNet.getCoreMask(
                     bitmap = source,
-                    smoothMask = true,
-                    enhanceEdges = false,
-                )
-            }
-            BackgroundMaskModel.U2NETP,
-            BackgroundMaskModel.U2NET -> {
-                u2Net.getMask(source, model.assetName)
-                    ?: throw IllegalStateException("${model.assetName} is not available")
-            }
-            BackgroundMaskModel.IS_NET -> {
-                val result = isNet.getCoreMask(source)
-                    ?: throw IllegalStateException("${model.assetName} is not available")
-                result.mask to result.confidencePercent
-            }
-            BackgroundMaskModel.RES2NET,
-            BackgroundMaskModel.BIREFNET,
-            BackgroundMaskModel.MOBILENET_V2 -> {
-                foregroundOnnx.getMask(
-                    bitmap = source,
-                    assetName = model.assetName,
-                    inputSize = requireNotNull(model.inputSize),
+                    modelAsset = model.assetName,
+                    inputSize = requireNotNull(model.inputSize)
                 ) ?: throw IllegalStateException("${model.assetName} is not available")
+                result.mask to result.confidencePercent
             }
         }
         return MaskModelResult(
@@ -177,24 +164,6 @@ class HybridBackgroundRemover(
     ): MaskModelResult? {
         val start = SystemClock.elapsedRealtime()
         return when (model) {
-            CoreMaskModel.YOLO_V8 -> {
-                val result = yolo.getCoreMask(source) ?: return null
-                MaskModelResult(
-                    mask = result.mask,
-                    confidencePercent = (result.confidence * 100f).toInt().coerceIn(0, 100),
-                    route = "yolov8(${result.modelAsset}, class=${result.classIndex}, shape=${result.outputSummary})",
-                    elapsedMs = SystemClock.elapsedRealtime() - start,
-                )
-            }
-            CoreMaskModel.IS_NET -> {
-                val result = isNet.getCoreMask(source) ?: return null
-                MaskModelResult(
-                    mask = result.mask,
-                    confidencePercent = result.confidencePercent,
-                    route = "isnet(${result.modelAsset}, shape=${result.outputSummary})",
-                    elapsedMs = SystemClock.elapsedRealtime() - start,
-                )
-            }
             CoreMaskModel.ML_KIT -> {
                 val mask = mlKit.getMask(source) ?: return null
                 MaskModelResult(
@@ -228,21 +197,42 @@ class HybridBackgroundRemover(
         route: String,
         timing: MaskTiming,
     ): RemoveBgResult {
+        val fullCutout = applyMaskToImage(source, mask)
+        val displayCutout = fullCutout.scaledForLabPreview(LAB_PREVIEW_MAX_SIDE)
+        if (displayCutout !== fullCutout && !fullCutout.isRecycled) {
+            fullCutout.recycle()
+        }
+
+        val fullMaskPreview = mask.toPreviewBitmap()
+        val displayMaskPreview = fullMaskPreview.scaledForLabPreview(LAB_PREVIEW_MAX_SIDE)
+        if (displayMaskPreview !== fullMaskPreview && !fullMaskPreview.isRecycled) {
+            fullMaskPreview.recycle()
+        }
+
         return RemoveBgResult(
-            bitmap = applyMaskToImage(source, mask),
+            bitmap = displayCutout,
             confidencePercent = confidencePercent,
             route = route,
             timing = timing,
-            maskPreview = mask.toPreviewBitmap(),
+            maskPreview = displayMaskPreview,
         )
     }
 
     override fun close() {
-        yolo.close()
         isNet.close()
         mlKit.close()
-        u2Net.close()
-        foregroundOnnx.close()
-        BackgroundRemover.close()
+    }
+}
+
+private fun Bitmap.scaledForLabPreview(maxSide: Int): Bitmap {
+    val currentMaxSide = maxOf(width, height)
+    if (currentMaxSide <= maxSide) return this
+
+    val scale = maxSide.toFloat() / currentMaxSide.toFloat()
+    val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+    val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+
+    return Bitmap.createScaledBitmap(this, targetWidth, targetHeight, true).also {
+        it.setHasAlpha(hasAlpha())
     }
 }

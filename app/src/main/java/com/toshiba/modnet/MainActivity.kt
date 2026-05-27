@@ -96,28 +96,36 @@ private fun BackgroundRemoverScreen() {
     var labResults by remember { mutableStateOf<List<FusionLabResult>>(emptyList()) }
     var compareTotalMs by remember { mutableStateOf<Long?>(null) }
     var selectedBackgrounds by remember {
-        mutableStateOf(setOf(BackgroundMaskModel.MODNET_FP16))
+        mutableStateOf(setOf(BackgroundMaskModel.U2NETP))
     }
     var selectedCores by remember {
-        mutableStateOf(setOf(CoreMaskModel.YOLO_V8, CoreMaskModel.IS_NET, CoreMaskModel.ML_KIT))
+        mutableStateOf(setOf(CoreMaskModel.ML_KIT))
     }
     var status by remember { mutableStateOf("Chon background model va core mask model de test fusion") }
     var isProcessing by remember { mutableStateOf(false) }
     var showPicker by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
-        onDispose { hybridRemover.close() }
+        onDispose {
+            labResults.recycleBitmaps()
+            sourceBitmap?.recycleIfAlive()
+            hybridRemover.close()
+        }
     }
 
     suspend fun processUri(uri: Uri) {
         isProcessing = true
         status = "Dang khoi tao model..."
+        val previousSource = sourceBitmap
+        val previousResults = labResults
         sourceBitmap = null
         labResults = emptyList()
         compareTotalMs = null
+        previousResults.recycleBitmaps()
+        previousSource?.recycleIfAlive()
 
         try {
-            val backgrounds = selectedBackgrounds.ifEmpty { setOf(BackgroundMaskModel.MODNET_FP16) }
+            val backgrounds = selectedBackgrounds.ifEmpty { setOf(BackgroundMaskModel.U2NETP) }
             val cores = selectedCores
             withContext(Dispatchers.IO) {
                 hybridRemover.prepare(backgrounds, cores)
@@ -133,6 +141,7 @@ private fun BackgroundRemoverScreen() {
             val compare = withContext(Dispatchers.Default) {
                 hybridRemover.compareBackgrounds(bitmap, backgrounds, cores)
             }
+            labResults.recycleBitmaps()
             labResults = compare.results
             compareTotalMs = compare.totalMs
             status = "Xong ${compare.results.size} ket qua"
@@ -406,4 +415,17 @@ private fun Bitmap.safeAspectRatio(): Float {
     val h = height.takeIf { it > 0 } ?: return 1f
     val ratio = w.toFloat() / h.toFloat()
     return if (ratio.isFinite() && ratio > 0f) ratio else 1f
+}
+
+private fun List<FusionLabResult>.recycleBitmaps() {
+    forEach { item ->
+        item.result.maskPreview?.recycleIfAlive()
+        item.result.bitmap.recycleIfAlive()
+    }
+}
+
+private fun Bitmap.recycleIfAlive() {
+    if (!isRecycled) {
+        recycle()
+    }
 }
